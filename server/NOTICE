@@ -1,0 +1,13 @@
+FM6MP server
+
+Credits
+
+- FH3MP (Forza Horizon 3 multiplayer revival): the xtsw codec, the cloud save store and wire format, the
+  PostgreSQL layer and the request logger in encore/ are ported from its server.
+- FH2MP (Forza Horizon 2 multiplayer revival): the account and session tables and the token sign-in that the
+  accounts package checks against, and the rule of refusing reads the game would otherwise overwrite.
+- Azimuth (Xbox One emulation layer), under which Forza Motorsport 6 is run and studied.
+- pgx (github.com/jackc/pgx), PostgreSQL driver for Go, MIT License, Copyright (c) 2013-2021 Jack Christensen.
+
+Forza Motorsport 6 is a trademark of Microsoft. This project is not affiliated with Microsoft or Turn 10
+Studios, and contains no game files or game-derived data.
