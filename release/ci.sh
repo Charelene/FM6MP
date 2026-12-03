@@ -17,8 +17,8 @@ cd "$root"
 lanes=()
 for a in "$@"; do
     case "$a" in
-        server) lanes+=("$a") ;;
-        all) lanes+=(server) ;;
+        # server and all are the same lane: it runs once however often it is named
+        server|all) [[ " ${lanes[*]-} " == *" server "* ]] || lanes+=(server) ;;
         -h|--help) sed -n "2,10p" "$root/release/ci.sh"; exit 0 ;;
         *) echo "unknown lane or option: $a" >&2; exit 2 ;;
     esac
@@ -39,10 +39,18 @@ pg_root=
 pg_reason=
 # The cluster is thrown away after the run, so it never waits for the disk.
 pg_fast="-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c wal_level=minimal -c max_wal_senders=0 -c autovacuum=off"
-pg_stop() { [ -z "$pg_root" ] || { pg_ctl -D "$pg_root/data" -m immediate stop >/dev/null 2>&1 || echo "pg_ctl could not stop the disposable cluster (its folder is removed anyway)" >&2; rm -rf "$pg_root"; pg_root=; }; }
+pg_stop() {   # stop the cluster if one is running, then remove its folder
+    [ -n "$pg_root" ] || return 0
+    if [ -f "$pg_root/data/postmaster.pid" ] && ! pg_ctl -D "$pg_root/data" -m immediate stop >/dev/null 2>&1; then
+        echo "pg_ctl could not stop the disposable cluster (its folder is removed anyway)" >&2
+    fi
+    rm -rf "$pg_root"
+    pg_root=
+}
 trap 'pg_stop; rm -f "$notes"' EXIT
 pg_start() {   # a disposable cluster on a loopback port, exported as ENCORE_TEST_PG_DSN (the same as FH2MP's release/ci.sh)
     local bin port= try sockdir
+    pg_stop   # never two clusters: a cluster from an earlier start is stopped and removed first
     bin=$(ls /usr/lib/postgresql/*/bin/initdb 2>/dev/null | sort -V | tail -1)
     if ! command -v initdb >/dev/null; then
         if [ -n "$bin" ]; then PATH=$(dirname "$bin"):$PATH; else pg_reason="initdb is not installed"; return 1; fi
@@ -95,8 +103,8 @@ server_test() {   # go test -json over server/: the stream is kept as a result a
     local out jsonl unrun rc l
     out=$(mktemp)
     jsonl=${ENCORE_RESULTS_DIR:+$ENCORE_RESULTS_DIR/server.gotest.jsonl}
-    # -count=1: a result from the test cache is not a test that ran
-    set +e
+    # -count=1: a result from the test cache is not a test that ran. errexit is off here: run() turns it off around every step and turns it back
+    # on itself, so a failed or skipped test is recorded before the script goes on.
     ( cd server && go test -json -count=1 ./... ) > "$out" 2>&1
     rc=$?
     [ -z "$jsonl" ] || cp "$out" "$jsonl"
@@ -105,7 +113,6 @@ server_test() {   # go test -json over server/: the stream is kept as a result a
     grep '"Action":"output"' "$out" | sed -e 's/^.*"Output":"//' -e 's/"}$//' -e 's/","OutputType":.*$//' -e 's/\\"/"/g' \
         | while IFS= read -r l; do printf '%b' "$l"; done
     unrun=$(grep -c '"Action":"skip".*"Test":' "$out")
-    set -e
     rm -f "$out"
     [ $rc = 0 ] || return $rc
     if [ "${unrun:-0}" -gt 0 ]; then
