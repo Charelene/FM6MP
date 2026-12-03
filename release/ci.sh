@@ -5,7 +5,9 @@
 #
 # Lanes: server (go build, go vet and every Go test in server/), all (the same, for now).
 # A test that was not executed is not a passing test: the server lane fails when any Go test did not run (go test -json reports it
-# with the action "skip"). No FM6 test needs a database, so none is started.
+# with the action "skip"). TestCloudSignIn needs PostgreSQL: the lane starts a disposable cluster (initdb and pg_ctl on PATH) and
+# hands it over as ENCORE_TEST_PG_DSN. TestSchemaTable needs FM6_SCHEMA_TABLE, the online-services schema table exported from the game
+# (never in Git); without it, or without PostgreSQL, the lane fails and says which.
 # ENCORE_RESULTS_DIR (an absolute folder) collects server.gotest.jsonl (the go test -json stream) and summary.tsv (one line per step:
 # step, pass|FAIL, seconds, reason). The exit status is the same with or without it.
 set -euo pipefail
@@ -33,7 +35,39 @@ fi
 
 started=$(date +%s)
 notes=$(mktemp)
-trap 'rm -f "$notes"' EXIT
+pg_root=
+pg_reason=
+# The cluster is thrown away after the run, so it never waits for the disk.
+pg_fast="-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c wal_level=minimal -c max_wal_senders=0 -c autovacuum=off"
+pg_stop() { [ -z "$pg_root" ] || { pg_ctl -D "$pg_root/data" -m immediate stop >/dev/null 2>&1 || echo "pg_ctl could not stop the disposable cluster (its folder is removed anyway)" >&2; rm -rf "$pg_root"; pg_root=; }; }
+trap 'pg_stop; rm -f "$notes"' EXIT
+pg_start() {   # a disposable cluster on a loopback port, exported as ENCORE_TEST_PG_DSN (the same as FH2MP's release/ci.sh)
+    local bin port= try sockdir
+    bin=$(ls /usr/lib/postgresql/*/bin/initdb 2>/dev/null | sort -V | tail -1)
+    if ! command -v initdb >/dev/null; then
+        if [ -n "$bin" ]; then PATH=$(dirname "$bin"):$PATH; else pg_reason="initdb is not installed"; return 1; fi
+    fi
+    pg_root=$(mktemp -d)
+    if ! initdb -D "$pg_root/data" -A trust -N --no-locale --encoding=UTF8 >"$pg_root/initdb.log" 2>&1; then
+        cat "$pg_root/initdb.log" >&2
+        pg_reason="initdb failed"
+        return 2
+    fi
+    # a native Windows postgres cannot use an MSYS path as its socket directory: give it the mixed (C:/...) form there
+    sockdir=$pg_root
+    if command -v cygpath >/dev/null 2>&1; then sockdir=$(cygpath -m "$pg_root"); fi
+    for try in 1 2 3 4 5; do
+        port=$(( 20000 + RANDOM % 40000 ))
+        pg_ctl -D "$pg_root/data" -l "$pg_root/postgres.log" -o "-h 127.0.0.1 -p $port -k $sockdir $pg_fast" -w start >/dev/null 2>&1 && break
+        port=
+    done
+    if [ -z "$port" ]; then
+        cat "$pg_root/postgres.log" >&2 || echo "postgres.log is missing" >&2
+        pg_reason="the disposable PostgreSQL did not start on 5 random ports"
+        return 2
+    fi
+    export ENCORE_TEST_PG_DSN="postgresql://$(id -un)@127.0.0.1:$port/postgres"
+}
 
 note() {   # note <step> <pass|FAIL> <seconds> [reason]
     local reason=${4:-}
@@ -82,6 +116,10 @@ server_test() {   # go test -json over server/: the stream is kept as a result a
 
 lane_server() {
     command -v go >/dev/null 2>&1 || { note "server" FAIL 0 "go is not installed"; return; }
+    if [ -z "${FM6_SCHEMA_TABLE:-}" ] || [ ! -f "$FM6_SCHEMA_TABLE" ]; then
+        note "schema table" FAIL 0 "FM6_SCHEMA_TABLE is not a file: point it at online-services-xls-schemas.tsv"
+    fi
+    if ! pg_start; then note "postgresql" FAIL 0 "$pg_reason"; fi
     run "go build, go vet" server_build_vet
     run "go test" server_test
 }
